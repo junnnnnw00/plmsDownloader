@@ -14,6 +14,7 @@ Usage:
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -154,6 +155,40 @@ def extract_sources(session: requests.Session, page_url: str,
         if src:
             sources.append(("tag", _abs(src, page_url)))
 
+    # Scan all HTML tags for custom attributes like data-setup-lazy
+    for tag in soup.find_all(True):
+        for attr, val in tag.attrs.items():
+            if not isinstance(val, str):
+                continue
+
+            # Check if it has data-setup-lazy or looks like JSON with video sources
+            if attr == "data-setup-lazy" or ("sources" in val and (".mp4" in val or ".m3u8" in val)):
+                try:
+                    # Clean escaped slashes (e.g. \/ to /) if present
+                    val_clean = val.replace("\\/", "/")
+                    data = json.loads(val_clean)
+                    if isinstance(data, dict):
+                        # check if it's like {"sources": {"src": "...", ...}} or {"sources": [{"src": "..."}]}
+                        srcs = data.get("sources")
+                        if isinstance(srcs, dict) and "src" in srcs:
+                            sources.append(("lazy_setup", _abs(srcs["src"], page_url)))
+                        elif isinstance(srcs, list):
+                            for s in srcs:
+                                if isinstance(s, dict) and "src" in s:
+                                    sources.append(("lazy_setup", _abs(s["src"], page_url)))
+                        elif isinstance(data, dict) and "src" in data:
+                            sources.append(("lazy_setup", _abs(data["src"], page_url)))
+                except Exception:
+                    # fallback regex search for urls in the attribute value
+                    for m in re.finditer(r'https?(?:\:|\\:)(?:\\/\\/|\/\/)[^\s"\'\}]+', val):
+                        url = m.group(0).replace("\\/", "/").replace("\\:", ":")
+                        sources.append(("attr_regex_url", _abs(url, page_url)))
+
+            # If it's a direct url in a custom attribute
+            elif any(ext in val for ext in (".mp4", ".m3u8", ".webm")):
+                if val.startswith("http") or val.startswith("//") or val.startswith("/"):
+                    sources.append(("attr_val", _abs(val, page_url)))
+
     for script in soup.find_all("script"):
         text = script.string or ""
 
@@ -196,10 +231,62 @@ def extract_sources(session: requests.Session, page_url: str,
 # Download helpers
 # ---------------------------------------------------------------------------
 
+def find_python_3_10_plus() -> str | None:
+    if sys.version_info >= (3, 10):
+        return sys.executable
+
+    paths = [
+        "/Users/junwoo/anaconda3/bin/python",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+    ]
+    for name in ["python3", "python", "python3.13", "python3.12", "python3.11", "python3.10"]:
+        p = shutil.which(name)
+        if p and p not in paths:
+            paths.append(p)
+
+    for p in paths:
+        if os.path.exists(p):
+            try:
+                res = subprocess.run(
+                    [p, "-c", "import sys; print(sys.version_info >= (3, 10))"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2
+                )
+                if res.returncode == 0 and res.stdout.strip() == "True":
+                    return p
+            except Exception:
+                pass
+    return None
+
+
 def run_ytdlp(url: str, tmpl: str, cookie_file: str,
               referer: str | None = None) -> bool:
-    cmd = [
-        "yt-dlp",
+    ytdlp_path = shutil.which("yt-dlp")
+    if ytdlp_path:
+        is_python_script = False
+        try:
+            with open(ytdlp_path, "rb") as f:
+                first_line = f.readline()
+                if first_line.startswith(b"#!") and b"python" in first_line:
+                    is_python_script = True
+        except Exception:
+            pass
+
+        if is_python_script:
+            py_bin = find_python_3_10_plus()
+            if py_bin:
+                cmd = [py_bin, ytdlp_path]
+            else:
+                print("    [!] Warning: Could not find Python 3.10+ interpreter to run yt-dlp script.")
+                cmd = [sys.executable, ytdlp_path]
+        else:
+            cmd = [ytdlp_path]
+    else:
+        cmd = ["yt-dlp"]
+
+    cmd += [
         "--cookies", cookie_file,
         "-o", tmpl,
         "--no-playlist",
@@ -208,6 +295,8 @@ def run_ytdlp(url: str, tmpl: str, cookie_file: str,
     if referer:
         cmd += ["--referer", referer]
     cmd.append(url)
+
+    print(f"    Running yt-dlp command: {' '.join(cmd)}")
     return subprocess.run(cmd).returncode == 0
 
 
@@ -332,6 +421,7 @@ def download(viewer_url: str, output_dir: str = "downloads") -> None:
 
 if __name__ == "__main__":
     import argparse
+    print(f"[+] Running downloader.py under Python {sys.version.split()[0]} ({sys.executable})")
 
     parser = argparse.ArgumentParser(
         description="POSTECH LMS VOD Downloader – saves MP4 + MP3",
