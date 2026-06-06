@@ -496,18 +496,21 @@ def download(viewer_url: str, output_dir: str = "downloads", cookies: list[dict]
 
     # 5. Extract MP3
     print("\n[+] Extracting MP3 audio …")
-    if extract_mp3(downloaded, mp3_path):
+    mp3_success = extract_mp3(downloaded, mp3_path)
+    if mp3_success:
         print(f"[+] MP3 saved: {mp3_path}")
     else:
-        print("[!] MP3 extraction failed")
+        print("[!] MP3 extraction failed (possibly no audio track in video)")
 
     Path(cookie_file).unlink(missing_ok=True)
 
-    if audio_only:
+    if audio_only and mp3_success:
         downloaded.unlink(missing_ok=True)
         print(f"\nDone.\n  Audio : {mp3_path}")
+    elif audio_only and not mp3_success:
+        print(f"\nDone (No audio track found, kept video).\n  Video : {downloaded}")
     else:
-        print(f"\nDone.\n  Video : {downloaded}\n  Audio : {mp3_path}")
+        print(f"\nDone.\n  Video : {downloaded}\n  Audio : {mp3_path if mp3_success else 'None'}")
 
 
 # ---------------------------------------------------------------------------
