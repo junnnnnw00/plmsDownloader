@@ -293,6 +293,7 @@ def run_ytdlp(url: str, tmpl: str, cookie_file: str,
         "-o", tmpl,
         "--no-playlist",
         "--retries", "3",
+        "--fixup", "warn",  # only warn on post-processing errors (like HLS audio header missing sample rate) instead of failing
     ]
     if referer:
         cmd += ["--referer", referer]
@@ -309,9 +310,12 @@ def run_ffmpeg_download(url: str, out: Path,
         headers += f"\r\nReferer: {referer}"
     cmd = [
         "ffmpeg", "-y",
+        "-probesize", "20M",
+        "-analyzeduration", "20M",
         "-headers", headers,
         "-i", url,
-        "-c", "copy",
+        "-c:v", "copy",
+        "-c:a", "aac",  # decode and re-encode audio to aac to set correct container metadata (sample rate, channels) for HLS
         str(out),
     ]
     return subprocess.run(cmd).returncode == 0
@@ -320,6 +324,8 @@ def run_ffmpeg_download(url: str, out: Path,
 def extract_mp3(video: Path, mp3: Path) -> bool:
     cmd = [
         "ffmpeg", "-y",
+        "-probesize", "20M",
+        "-analyzeduration", "20M",
         "-i", str(video),
         "-vn",
         "-acodec", "libmp3lame",
