@@ -332,15 +332,16 @@ def extract_mp3(video: Path, mp3: Path) -> bool:
 # Main
 # ---------------------------------------------------------------------------
 
-def download(viewer_url: str, output_dir: str = "downloads") -> None:
+def download(viewer_url: str, output_dir: str = "downloads", cookies: list[dict] = None, audio_only: bool = False) -> None:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     params = parse_qs(urlparse(viewer_url).query)
     vid_id = params.get("id", ["unknown"])[0]
 
-    # 1. Login via headless browser (handles SSO JS crypto)
-    cookies = login_and_get_cookies()
+    # 1. Login via headless browser (handles SSO JS crypto) if not provided
+    if not cookies:
+        cookies = login_and_get_cookies()
 
     session = cookies_to_requests_session(cookies)
     cookie_file = cookies_to_netscape_file(cookies)
@@ -412,7 +413,11 @@ def download(viewer_url: str, output_dir: str = "downloads") -> None:
 
     Path(cookie_file).unlink(missing_ok=True)
 
-    print(f"\nDone.\n  Video : {downloaded}\n  Audio : {mp3_path}")
+    if audio_only:
+        downloaded.unlink(missing_ok=True)
+        print(f"\nDone.\n  Audio : {mp3_path}")
+    else:
+        print(f"\nDone.\n  Video : {downloaded}\n  Audio : {mp3_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -427,21 +432,52 @@ if __name__ == "__main__":
         description="POSTECH LMS VOD Downloader – saves MP4 + MP3",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Examples:
-  python downloader.py
   python downloader.py "https://plms.postech.ac.kr/mod/vod/viewer.php?id=222982"
-  python downloader.py "https://plms.postech.ac.kr/mod/vod/viewer.php?id=222982" -o my_lectures
+  python downloader.py "https://plms.postech.ac.kr/mod/vod/viewer.php?id=222982" "https://plms.postech.ac.kr/mod/vod/viewer.php?id=222983"
+  python downloader.py "https://plms.postech.ac.kr/mod/vod/viewer.php?id=222982" -a -o my_lectures
 """,
     )
     parser.add_argument(
-        "url",
-        nargs="?",
-        default="https://plms.postech.ac.kr/mod/vod/viewer.php?id=222982",
-        help="VOD viewer URL",
+        "urls",
+        nargs="*",
+        help="VOD viewer URL(s) to download",
     )
     parser.add_argument(
         "-o", "--output",
         default="downloads",
         help="Output directory (default: downloads/)",
     )
+    parser.add_argument(
+        "-a", "--audio-only",
+        action="store_true",
+        help="Download only audio (MP3) and delete the temporary video file",
+    )
     args = parser.parse_args()
-    download(args.url, args.output)
+
+    # Default URL if none provided
+    urls = args.urls
+    if not urls:
+        urls = ["https://plms.postech.ac.kr/mod/vod/viewer.php?id=222982"]
+
+    # Deduplicate URLs while preserving order
+    urls = list(dict.fromkeys(urls))
+
+    print(f"[+] Queue: {len(urls)} VOD(s) to download")
+
+    # 1. Login once and get cookies for reuse
+    try:
+        cookies = login_and_get_cookies()
+    except Exception as e:
+        sys.exit(f"ERROR: Login failed: {e}")
+
+    # 2. Download each VOD using the same cookies
+    for i, url in enumerate(urls, 1):
+        print(f"\n==================================================")
+        print(f"[+] [{i}/{len(urls)}] Processing URL: {url}")
+        print(f"==================================================")
+        try:
+            download(url, args.output, cookies=cookies, audio_only=args.audio_only)
+        except Exception as e:
+            print(f"\n[!] ERROR: Failed to download {url}: {e}")
+
+    print("\n[+] All tasks finished.")
