@@ -135,18 +135,20 @@ def _abs(url: str, base: str) -> str:
 
 
 def extract_sources(session: requests.Session, page_url: str,
-                    _depth: int = 0) -> list[tuple[str, str]]:
+                    _depth: int = 0, html: str = None) -> list[tuple[str, str]]:
     """Return list of (kind, url) tuples for every candidate video source."""
     if _depth > 2:
         return []
 
-    try:
-        resp = session.get(page_url, timeout=20)
-    except Exception as exc:
-        print(f"    [!] Could not fetch {page_url}: {exc}")
-        return []
+    if html is None:
+        try:
+            resp = session.get(page_url, timeout=20)
+            html = resp.text
+        except Exception as exc:
+            print(f"    [!] Could not fetch {page_url}: {exc}")
+            return []
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(html, "html.parser")
     sources: list[tuple[str, str]] = []
 
     # <video src> / <source src>
@@ -332,7 +334,64 @@ def extract_mp3(video: Path, mp3: Path) -> bool:
 # Main
 # ---------------------------------------------------------------------------
 
-def download(viewer_url: str, output_dir: str = "downloads", cookies: list[dict] = None, audio_only: bool = False) -> None:
+def clean_filename(filename: str) -> str:
+    # Replace illegal characters
+    filename = filename.replace("/", "-").replace(":", " -")
+    # Strip any other character that is not alphanumeric, space, dot, hyphen, underscore, bracket
+    filename = re.sub(r'[^\w\s\.\-\[\]\(\)]', '', filename)
+    # Replace multiple spaces with a single space
+    filename = re.sub(r'\s+', ' ', filename)
+    return filename.strip()
+
+
+def parse_lecture_number(text: str) -> float | None:
+    # remove bracketed text like [4/20 Lecture Video]
+    text_clean = re.sub(r'\[[^\]]*\]', '', text)
+    # remove parenthesis
+    text_clean = re.sub(r'\([^\)]*\)', '', text_clean)
+    # Find numbers in the remaining text
+    match = re.search(r'\b(\d+(?:\.\d+)?)\b', text_clean)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def extract_course_vod_links(session: requests.Session, course_url: str) -> list[tuple[str, str]]:
+    try:
+        resp = session.get(course_url, timeout=20)
+    except Exception as exc:
+        print(f"    [!] Could not fetch course page {course_url}: {exc}")
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    vod_links = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"]
+        if "/mod/vod/view.php" in href or "/mod/vod/viewer.php" in href:
+            text = a.get_text().strip()
+            span = a.find("span", class_="instancename")
+            if span:
+                text = span.get_text().strip()
+                if text.startswith("VOD"):
+                    text = text[3:].strip()
+                if text.endswith("동영상"):
+                    text = text[:-3].strip()
+            
+            # Normalize to viewer.php link
+            viewer_href = href.replace("/mod/vod/view.php", "/mod/vod/viewer.php")
+            vod_links.append((viewer_href, text))
+
+    seen = set()
+    unique_links = []
+    for href, text in vod_links:
+        if href not in seen:
+            seen.add(href)
+            unique_links.append((href, text))
+
+    return unique_links
+
+
+def download(viewer_url: str, output_dir: str = "downloads", cookies: list[dict] = None, audio_only: bool = False, initial_title: str = None) -> None:
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -347,19 +406,50 @@ def download(viewer_url: str, output_dir: str = "downloads", cookies: list[dict]
     cookie_file = cookies_to_netscape_file(cookies)
     cookie_header = cookies_to_header(cookies)
 
-    # 2. Parse viewer page for embedded video sources
-    print(f"\n[+] Scanning viewer page: {viewer_url}")
-    sources = extract_sources(session, viewer_url)
+    # 2. Fetch page once to extract title and sources
+    try:
+        resp = session.get(viewer_url, timeout=20)
+        page_html = resp.text
+    except Exception as exc:
+        print(f"    [!] Could not fetch viewer page: {exc}")
+        return
+
+    soup = BeautifulSoup(page_html, "html.parser")
+
+    # Extract title from viewer page if not provided
+    title = initial_title
+    if not title:
+        title_tag = soup.find("title")
+        if title_tag:
+            title_str = title_tag.get_text().strip()
+            parts = title_str.split(" : ")
+            if len(parts) >= 2:
+                title = " : ".join(parts[1:]).strip()
+            else:
+                title = title_str
+        else:
+            title = "unknown"
+
+    # Clean title for filename
+    safe_title = clean_filename(title)
+    if not safe_title or safe_title.lower() == "unknown":
+        safe_title = f"lecture_{vid_id}"
+
+    print(f"    VOD Title: {title}")
+    print(f"    Target Filename: {safe_title}")
+
+    # Parse sources
+    sources = extract_sources(session, viewer_url, html=page_html)
     unique_sources = list(dict.fromkeys(url for _, url in sources))
     print(f"    Found {len(unique_sources)} candidate source(s)")
 
-    tmpl = str(out / f"lecture_{vid_id}.%(ext)s")
-    mp4_path = out / f"lecture_{vid_id}.mp4"
-    mp3_path = out / f"lecture_{vid_id}.mp3"
+    tmpl = str(out / f"{safe_title}.%(ext)s")
+    mp4_path = out / f"{safe_title}.mp4"
+    mp3_path = out / f"{safe_title}.mp3"
 
     def _find_downloaded() -> Path | None:
         for ext in (".mp4", ".mkv", ".webm", ".ts"):
-            p = out / f"lecture_{vid_id}{ext}"
+            p = out / f"{safe_title}{ext}"
             if p.exists():
                 return p
         return None
@@ -440,7 +530,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "urls",
         nargs="*",
-        help="VOD viewer URL(s) to download",
+        help="VOD viewer URL(s) or Course URL(s) to download",
     )
     parser.add_argument(
         "-o", "--output",
@@ -452,6 +542,16 @@ if __name__ == "__main__":
         action="store_true",
         help="Download only audio (MP3) and delete the temporary video file",
     )
+    parser.add_argument(
+        "-r", "--range",
+        default=None,
+        help="Range of lecture numbers to download from a course page (e.g. 8-19)",
+    )
+    parser.add_argument(
+        "--exclude",
+        default="5minutes,5minute,summary,presentation",
+        help="Comma-separated keywords to exclude from VOD titles (case-insensitive)",
+    )
     args = parser.parse_args()
 
     # Default URL if none provided
@@ -459,24 +559,71 @@ if __name__ == "__main__":
     if not urls:
         urls = ["https://plms.postech.ac.kr/mod/vod/viewer.php?id=222982"]
 
-    # Deduplicate URLs while preserving order
-    urls = list(dict.fromkeys(urls))
-
-    print(f"[+] Queue: {len(urls)} VOD(s) to download")
-
     # 1. Login once and get cookies for reuse
     try:
         cookies = login_and_get_cookies()
     except Exception as e:
         sys.exit(f"ERROR: Login failed: {e}")
 
-    # 2. Download each VOD using the same cookies
-    for i, url in enumerate(urls, 1):
+    session = cookies_to_requests_session(cookies)
+
+    # 2. Process URLs (resolving course pages to VOD links)
+    resolved_urls = []
+    for url in urls:
+        if "/course/view.php" in url:
+            print(f"[+] Scanning course page for VOD links: {url}")
+            course_vods = extract_course_vod_links(session, url)
+            print(f"    Found {len(course_vods)} VOD(s) on course page")
+
+            exclude_keywords = [k.strip().lower() for k in args.exclude.split(",") if k.strip()]
+
+            filtered_count = 0
+            for href, text in course_vods:
+                # 1. Exclude filter
+                if any(kw in text.lower() for kw in exclude_keywords):
+                    print(f"    [-] Excluded (matches keyword): {text}")
+                    continue
+
+                # 2. Range filter
+                if args.range:
+                    lec_num = parse_lecture_number(text)
+                    if lec_num is not None:
+                        try:
+                            start, end = map(float, args.range.split("-"))
+                            if not (start <= lec_num <= end):
+                                print(f"    [-] Excluded (out of range {args.range}): {text} (Parsed Lec {lec_num})")
+                                continue
+                        except Exception:
+                            pass
+                    else:
+                        print(f"    [-] Excluded (no lecture number found, but range is specified): {text}")
+                        continue
+
+                resolved_urls.append((href, text))
+                filtered_count += 1
+            print(f"    {filtered_count} VODs matched the filters.")
+        else:
+            resolved_urls.append((url, None))
+
+    # Deduplicate resolved URLs while preserving order
+    seen = set()
+    unique_resolved_urls = []
+    for href, text in resolved_urls:
+        if href not in seen:
+            seen.add(href)
+            unique_resolved_urls.append((href, text))
+
+    print(f"[+] Queue: {len(unique_resolved_urls)} VOD(s) to download")
+
+    # 3. Download each VOD using the same cookies
+    for i, (url, initial_title) in enumerate(unique_resolved_urls, 1):
         print(f"\n==================================================")
-        print(f"[+] [{i}/{len(urls)}] Processing URL: {url}")
+        print(f"[+] [{i}/{len(unique_resolved_urls)}] Processing URL: {url}")
+        if initial_title:
+            print(f"    Expected Title: {initial_title}")
         print(f"==================================================")
         try:
-            download(url, args.output, cookies=cookies, audio_only=args.audio_only)
+            download(url, args.output, cookies=cookies, audio_only=args.audio_only, initial_title=initial_title)
         except Exception as e:
             print(f"\n[!] ERROR: Failed to download {url}: {e}")
 
